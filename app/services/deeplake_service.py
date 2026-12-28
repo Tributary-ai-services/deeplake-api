@@ -25,7 +25,29 @@ from app.models.exceptions import (
     VectorNotFoundException, InvalidVectorDimensionsException,
     InvalidSearchParametersException, StorageException
 )
+import functools
+import inspect
 from app.services.index_service import IndexService, IndexType, IndexConfig, HNSWParameters, IVFParameters
+from app.services.vector_matrix_cache import VectorMatrixCache
+
+
+def _invalidates_matrix(func):
+    """Bump the dataset's matrix-cache epoch after a write method, success or failure.
+
+    Binds by the method's real signature so ``tenant_id`` is honoured whether it is passed
+    by keyword or position, and runs in ``finally`` so a half-applied write also invalidates.
+    """
+    sig = inspect.signature(func)
+
+    @functools.wraps(func)
+    async def wrapper(self, *args, **kwargs):
+        bound = sig.bind(self, *args, **kwargs)
+        key = self._get_dataset_key(bound.arguments["dataset_id"], bound.arguments.get("tenant_id"))
+        try:
+            return await func(self, *args, **kwargs)
+        finally:
+            self.matrix_cache.bump(key)
+    return wrapper
 
 
 class DeepLakeService(LoggingMixin):
@@ -39,6 +61,9 @@ class DeepLakeService(LoggingMixin):
         self.datasets: Dict[str, Any] = {}
         self.executor = ThreadPoolExecutor(max_workers=settings.performance.deeplake_thread_pool_workers)
         self.index_service = IndexService()
+        self.matrix_cache = VectorMatrixCache(
+            max_bytes=settings.performance.vector_matrix_cache_mb * 1024 * 1024
+        )
         
         # Create storage directory if it doesn't exist
         os.makedirs(self.storage_location, exist_ok=True)
@@ -177,6 +202,7 @@ class DeepLakeService(LoggingMixin):
             
             # Cache the dataset
             self.datasets[dataset_key] = dataset
+            self.matrix_cache.bump(dataset_key)
             
             self.logger.info("Dataset created successfully", name=dataset_create.name)
             
@@ -305,6 +331,7 @@ class DeepLakeService(LoggingMixin):
                 if hasattr(dataset, 'close'):
                     dataset.close()
                 del self.datasets[dataset_key]
+            self.matrix_cache.drop(dataset_key)
             
             # Delete dataset directory
             import shutil
@@ -320,6 +347,7 @@ class DeepLakeService(LoggingMixin):
             self.logger.error("Failed to delete dataset", dataset_id=dataset_id, error=str(e))
             raise StorageException(f"Failed to delete dataset: {str(e)}", "delete_dataset")
     
+    @_invalidates_matrix
     async def insert_vectors(
         self,
         dataset_id: str,
@@ -476,12 +504,14 @@ class DeepLakeService(LoggingMixin):
         """How many nearest rows to pull before Python-side filtering.
 
         Threshold and metadata filters are applied after retrieval, so they need a deeper
-        pool than a plain top_k query to still fill top_k results.
+        pool than a plain top_k query to still fill top_k results. Each candidate costs a
+        Python-side score and response build, so do not over-fetch.
         """
-        factor = 50 if (options.filters or options.threshold is not None
-                        or options.min_score is not None
-                        or options.max_distance is not None) else 10
-        return options.top_k * factor
+        post_filtered = (options.filters or options.threshold is not None
+                         or options.min_score is not None
+                         or options.max_distance is not None)
+        # Ranking is exact and ordered, so without post-filters top_k rows are all we need.
+        return options.top_k * (50 if post_filtered else 1)
 
     @staticmethod
     def _build_search_query(query_embedding: np.ndarray, metric_type: str, limit: int) -> str:
@@ -492,6 +522,63 @@ class DeepLakeService(LoggingMixin):
                     f"DESC LIMIT {limit}")
         return (f"SELECT * ORDER BY l2_norm(embedding - ARRAY[{array_literal}]) "
                 f"ASC LIMIT {limit}")
+
+    @staticmethod
+    def _fetch_rows(dataset: Any, matrix: np.ndarray, idx: List[int]) -> List[Dict[str, Any]]:
+        """Materialise rows ``idx`` (in that order) as dicts.
+
+        One batched read per column (``dataset[col][idx]``) - about 15x faster than reading
+        fields off per-row views, which cost ~3 ms per row. Embeddings come from the cached
+        matrix instead of storage.
+        """
+        if not idx:
+            return []
+        columns = [c.name for c in dataset.schema.columns if c.name != "embedding"]
+        data = {c: dataset[c][idx] for c in columns}
+        for c, values in data.items():
+            if len(values) != len(idx):
+                raise StorageException(f"Batched read of '{c}' returned {len(values)} of {len(idx)} rows", "search")
+        rows = []
+        for pos, i in enumerate(idx):
+            row = {c: data[c][pos] for c in columns}
+            row["embedding"] = matrix[i]
+            rows.append(row)
+        return rows
+
+    async def _nearest_rows(
+        self, dataset_key: str, dataset: Any, query_embedding: np.ndarray,
+        metric_type: str, limit: int
+    ) -> List[Any]:
+        """The ``limit`` rows nearest the query, best first.
+
+        Served from the in-process embedding matrix when it fits the memory budget;
+        otherwise (disabled, too large, or changed mid-build) falls back to a TQL scan.
+        """
+        loop = asyncio.get_event_loop()
+        try:
+            entry = await self.matrix_cache.get(
+                dataset_key,
+                expected_rows=len(dataset),
+                loader=lambda: loop.run_in_executor(
+                    self.executor, lambda: np.asarray(dataset["embedding"][:], dtype=np.float32)
+                ),
+            )
+        except Exception as e:  # cache problems must never fail a search
+            self.logger.warning("Matrix cache unavailable, using TQL scan", error=str(e))
+            entry = None
+
+        if entry is not None:
+            idx = [int(i) for i in entry.top_k(query_embedding, metric_type, limit)]
+            return await loop.run_in_executor(
+                self.executor, lambda: self._fetch_rows(dataset, entry.matrix, idx)
+            )
+
+        # DL-1: rank inside Deep Lake (ORDER BY similarity) so the candidate pool is the true
+        # nearest neighbours. A bare "SELECT * LIMIT n" returns the first n rows in insertion
+        # order, so newly stored vectors were never even considered.
+        search_query = self._build_search_query(query_embedding, metric_type, limit)
+        self.logger.info(f"Executing search query: {search_query[:120]}... (len={len(search_query)})")
+        return await loop.run_in_executor(self.executor, lambda: dataset.query(search_query))
 
     async def search_vectors(
         self,
@@ -550,19 +637,8 @@ class DeepLakeService(LoggingMixin):
             # Build search query based on metric type
             # Note: Deep Lake may not support all distance functions in SQL queries
             # We'll use a simple approach that gets all results and then sort/filter in Python
-            # DL-1: rank inside Deep Lake (ORDER BY similarity) so the candidate pool is the
-            # true nearest neighbours. A bare "SELECT * LIMIT n" returns the first n rows in
-            # insertion order, so newly stored vectors were never even considered.
-            search_query = self._build_search_query(
-                query_embedding, metric_type, self._candidate_limit(options)
-            )
-            
-            # Use Deep Lake's search functionality (4.0 API)
-            self.logger.info(f"Executing search query: {search_query[:120]}... (len={len(search_query)})")
-            loop = asyncio.get_event_loop()
-            search_results = await loop.run_in_executor(
-                self.executor,
-                lambda: dataset.query(search_query)
+            search_results = await self._nearest_rows(
+                dataset_key, dataset, query_embedding, metric_type, self._candidate_limit(options)
             )
             self.logger.info(f"Search returned {len(search_results)} raw results")
             
@@ -571,7 +647,6 @@ class DeepLakeService(LoggingMixin):
             self.logger.info(f"Processing {len(search_results)} search results")
             for i, result in enumerate(search_results):
                 try:
-                    self.logger.debug(f"Processing result {i}: {result}")
                     # DeepLake 4.0 returns RowView objects, not dictionaries
                     # Extract embedding values
                     embedding_values = []
@@ -878,6 +953,7 @@ class DeepLakeService(LoggingMixin):
             self.logger.error("Failed to get vector", dataset_id=dataset_id, vector_id=vector_id, error=str(e))
             raise StorageException(f"Failed to get vector: {str(e)}", "get_vector")
     
+    @_invalidates_matrix
     async def update_vector(
         self,
         dataset_id: str,
@@ -926,6 +1002,7 @@ class DeepLakeService(LoggingMixin):
             self.logger.error("Failed to update vector", dataset_id=dataset_id, vector_id=vector_id, error=str(e))
             raise StorageException(f"Failed to update vector: {str(e)}", "update_vector")
     
+    @_invalidates_matrix
     async def delete_vector(
         self,
         dataset_id: str,

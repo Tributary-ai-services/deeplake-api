@@ -24,3 +24,4 @@ sentence-transformers>=2.2.0
 # Cloud storage for backups
 boto3>=1.34.0
 botocore>=1.34.0
+threadpoolctl>=3.1.0

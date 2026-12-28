@@ -136,6 +136,12 @@ class PerformanceConfig(BaseSettings):
         description="Maximum concurrent search operations"
     )
     
+    # In-process embedding matrix cache for vector search (0 disables)
+    vector_matrix_cache_mb: int = Field(
+        default=256,
+        description="Memory budget (MB) for cached embedding matrices; 0 disables the cache"
+    )
+
     # Thread pool configuration
     deeplake_thread_pool_workers: int = Field(
         default=10,
