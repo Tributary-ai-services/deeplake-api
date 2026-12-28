@@ -147,6 +147,38 @@ class TestDeepLakeService:
         assert result.total_found >= 0
         assert result.query_time_ms > 0
     
+    async def test_search_finds_newest_vector_beyond_first_scan_window(
+        self, deeplake_service: DeepLakeService, test_dataset_data, test_vector_data
+    ):
+        """DL-1: search must rank in the engine, not scan the first top_k*10 rows.
+
+        With top_k=3 the old scan window was 30 rows; the matching vector is inserted
+        last (row 60), so it was never considered.
+        """
+        import numpy as np
+        dataset = await deeplake_service.create_dataset(DatasetCreate(**test_dataset_data), "default")
+        rng = np.random.default_rng(7)
+        target = rng.normal(size=128).astype(np.float32)
+
+        def vec(i, values):
+            return VectorCreate(**{**test_vector_data, "id": f"v{i}", "chunk_id": f"c{i}",
+                                   "values": [float(x) for x in values]})
+
+        batch = [vec(i, rng.normal(size=128)) for i in range(60)]
+        batch.append(vec(60, target + 0.001))
+        await deeplake_service.insert_vectors(dataset_id=dataset.id, vectors=batch, tenant_id="default")
+
+        result = await deeplake_service.search_vectors(
+            dataset_id=dataset.id,
+            query_vector=[float(x) for x in target],
+            options=SearchOptions(top_k=3),
+            tenant_id="default",
+        )
+
+        assert result.results, "search returned nothing"
+        assert result.results[0].vector.id == "v60"
+        assert result.results[0].score > 0.99
+
     async def test_search_nonexistent_dataset(self, deeplake_service: DeepLakeService, test_search_data):
         """Test searching in a non-existent dataset."""
         search_options = SearchOptions(**test_search_data["options"])

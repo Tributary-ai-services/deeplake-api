@@ -471,6 +471,28 @@ class DeepLakeService(LoggingMixin):
             self.logger.error("Failed to insert vectors", dataset_id=dataset_id, error=str(e), exc_info=True)
             raise StorageException(f"Failed to insert vectors: {str(e)}", "insert_vectors")
     
+    @staticmethod
+    def _candidate_limit(options: SearchOptions) -> int:
+        """How many nearest rows to pull before Python-side filtering.
+
+        Threshold and metadata filters are applied after retrieval, so they need a deeper
+        pool than a plain top_k query to still fill top_k results.
+        """
+        factor = 50 if (options.filters or options.threshold is not None
+                        or options.min_score is not None
+                        or options.max_distance is not None) else 10
+        return options.top_k * factor
+
+    @staticmethod
+    def _build_search_query(query_embedding: np.ndarray, metric_type: str, limit: int) -> str:
+        """TQL that orders by similarity in the engine (top-k, not first-k)."""
+        array_literal = ",".join(repr(float(x)) for x in query_embedding)
+        if metric_type.lower() == 'cosine':
+            return (f"SELECT * ORDER BY cosine_similarity(embedding, ARRAY[{array_literal}]) "
+                    f"DESC LIMIT {limit}")
+        return (f"SELECT * ORDER BY l2_norm(embedding - ARRAY[{array_literal}]) "
+                f"ASC LIMIT {limit}")
+
     async def search_vectors(
         self,
         dataset_id: str,
@@ -528,10 +550,15 @@ class DeepLakeService(LoggingMixin):
             # Build search query based on metric type
             # Note: Deep Lake may not support all distance functions in SQL queries
             # We'll use a simple approach that gets all results and then sort/filter in Python
-            search_query = f"SELECT * LIMIT {options.top_k * 10}"  # Get more results to sort later
+            # DL-1: rank inside Deep Lake (ORDER BY similarity) so the candidate pool is the
+            # true nearest neighbours. A bare "SELECT * LIMIT n" returns the first n rows in
+            # insertion order, so newly stored vectors were never even considered.
+            search_query = self._build_search_query(
+                query_embedding, metric_type, self._candidate_limit(options)
+            )
             
             # Use Deep Lake's search functionality (4.0 API)
-            self.logger.info(f"Executing search query: {search_query}")
+            self.logger.info(f"Executing search query: {search_query[:120]}... (len={len(search_query)})")
             loop = asyncio.get_event_loop()
             search_results = await loop.run_in_executor(
                 self.executor,
