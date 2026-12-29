@@ -205,3 +205,51 @@ class TestDeepLakeService:
         # List datasets for tenant2 should be empty
         datasets = await deeplake_service.list_datasets("tenant2")
         assert len(datasets) == 0
+
+class TestVectorLifecycleV4:
+    """DL-8: get/update/delete/batch-insert must work on Deep Lake v4 datasets."""
+
+    @staticmethod
+    def _vec(test_vector_data, i, values=None):
+        return VectorCreate(**{**test_vector_data, "id": f"v{i}", "chunk_id": f"c{i}",
+                               **({"values": values} if values is not None else {})})
+
+    async def _seed(self, svc, test_dataset_data, test_vector_data, n=3):
+        ds = await svc.create_dataset(DatasetCreate(**test_dataset_data), "default")
+        await svc.insert_vectors(dataset_id=ds.id, tenant_id="default",
+                                 vectors=[self._vec(test_vector_data, i) for i in range(n)])
+        return ds
+
+    async def test_get_update_delete_roundtrip(self, deeplake_service, test_dataset_data, test_vector_data):
+        from app.models.schemas import VectorUpdate
+        from app.models.exceptions import VectorNotFoundException
+        ds = await self._seed(deeplake_service, test_dataset_data, test_vector_data)
+
+        got = await deeplake_service.get_vector(ds.id, "v1", "default")
+        assert got.id == "v1"
+
+        new_values = [0.5] * len(got.values)
+        updated = await deeplake_service.update_vector(
+            ds.id, "v1", VectorUpdate(content="changed", values=new_values), "default")
+        assert updated.content == "changed"
+        assert updated.values[0] == pytest.approx(0.5)
+        # neighbours untouched
+        assert (await deeplake_service.get_vector(ds.id, "v0", "default")).content != "changed"
+
+        assert await deeplake_service.delete_vector(ds.id, "v1", "default") is True
+        with pytest.raises(VectorNotFoundException):
+            await deeplake_service.get_vector(ds.id, "v1", "default")
+        # remaining rows still addressable after the delete shifted indexes
+        assert (await deeplake_service.get_vector(ds.id, "v2", "default")).id == "v2"
+
+    async def test_batch_insert_vectors_and_skip_existing(self, deeplake_service, test_dataset_data, test_vector_data):
+        from app.models.schemas import VectorBatchInsert
+        ds = await self._seed(deeplake_service, test_dataset_data, test_vector_data, n=2)
+
+        req = VectorBatchInsert(vectors=[self._vec(test_vector_data, i) for i in (1, 2, 3)],
+                                skip_existing=True)
+        res = await deeplake_service.batch_insert_vectors(ds.id, req, "default")
+
+        assert res.inserted_count == 2          # v2, v3
+        assert res.skipped_count == 1           # v1 already there
+        assert (await deeplake_service.get_vector(ds.id, "v3", "default")).id == "v3"

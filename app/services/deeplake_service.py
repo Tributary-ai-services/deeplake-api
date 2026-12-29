@@ -953,6 +953,21 @@ class DeepLakeService(LoggingMixin):
             self.logger.error("Failed to get vector", dataset_id=dataset_id, vector_id=vector_id, error=str(e))
             raise StorageException(f"Failed to get vector: {str(e)}", "get_vector")
     
+    async def batch_insert_vectors(
+        self,
+        dataset_id: str,
+        batch_insert: VectorBatchInsert,
+        tenant_id: Optional[str] = None
+    ) -> VectorBatchResponse:
+        """Insert a ``VectorBatchInsert`` request (used by the import jobs)."""
+        return await self.insert_vectors(
+            dataset_id=dataset_id,
+            vectors=batch_insert.vectors,
+            tenant_id=tenant_id,
+            skip_existing=batch_insert.skip_existing,
+            overwrite=batch_insert.overwrite,
+        )
+
     @_invalidates_matrix
     async def update_vector(
         self,
@@ -1117,118 +1132,100 @@ class DeepLakeService(LoggingMixin):
             self.logger.error("Failed to list vectors", dataset_id=dataset_id, error=str(e))
             raise StorageException(f"Failed to list vectors: {str(e)}", "list_vectors")
     
+    @staticmethod
+    def _all_ids(dataset: Any) -> List[str]:
+        """Every vector id, in row order (Deep Lake v4 column read)."""
+        return [str(v) for v in dataset["id"][:]]
+
     def _find_vector_index_by_id(self, dataset: Any, vector_id: str) -> Optional[int]:
-        """Find the index of a vector by its ID."""
+        """Find the row index of a vector by its ID, or None."""
         try:
-            for i in range(len(dataset)):
-                if dataset.id[i].data()[0] == vector_id:
-                    return i
-            return None
-        except Exception:
-            return None
-    
+            ids = self._all_ids(dataset)
+            return ids.index(vector_id) if vector_id in ids else None
+        except Exception as e:
+            self.logger.error("Failed to look up vector id", vector_id=vector_id, error=str(e))
+            raise
+
     def _get_vector_data_by_index(self, dataset: Any, index: int) -> Dict[str, Any]:
-        """Get vector data by index."""
+        """Get one row as a dict (Deep Lake v4 column reads)."""
+        import json
+
+        def col(name: str, default: Any) -> Any:
+            value = dataset[name][index]
+            return default if value is None else value
+
         try:
-            import json
-            
-            # Get metadata and deserialize from JSON
-            metadata_json = dataset.metadata[index].data()[0] if dataset.metadata[index].data() else '{}'
             try:
-                metadata = json.loads(metadata_json)
+                metadata = json.loads(col("metadata", "{}"))
             except (json.JSONDecodeError, TypeError):
                 metadata = {}
-            
+
+            def when(name: str) -> datetime:
+                raw = col(name, "")
+                return datetime.fromisoformat(raw) if raw else datetime.now(timezone.utc)
+
             return {
-                'id': dataset.id[index].data()[0] if dataset.id[index].data() else '',
-                'document_id': dataset.document_id[index].data()[0] if dataset.document_id[index].data() else '',
-                'chunk_id': dataset.chunk_id[index].data()[0] if dataset.chunk_id[index].data() else '',
-                'values': dataset.embedding[index].data()[0].tolist() if dataset.embedding[index].data() else [],
-                'content': dataset.content[index].data()[0] if dataset.content[index].data() else '',
+                'id': str(col("id", "")),
+                'document_id': str(col("document_id", "")),
+                'chunk_id': str(col("chunk_id", "")),
+                'values': np.asarray(dataset["embedding"][index], dtype=np.float32).tolist(),
+                'content': str(col("content", "")),
                 'metadata': metadata,
-                'content_type': dataset.content_type[index].data()[0] if dataset.content_type[index].data() else 'text/plain',
-                'language': dataset.language[index].data()[0] if dataset.language[index].data() else 'en',
-                'chunk_index': int(dataset.chunk_index[index].data()[0]) if dataset.chunk_index[index].data() else 0,
-                'chunk_count': int(dataset.chunk_count[index].data()[0]) if dataset.chunk_count[index].data() else 1,
-                'model': dataset.model[index].data()[0] if dataset.model[index].data() else '',
-                'created_at': datetime.fromisoformat(dataset.created_at[index].data()[0]) if dataset.created_at[index].data() else datetime.now(timezone.utc),
-                'updated_at': datetime.fromisoformat(dataset.updated_at[index].data()[0]) if dataset.updated_at[index].data() else datetime.now(timezone.utc),
+                'content_type': str(col("content_type", "text/plain")),
+                'language': str(col("language", "en")),
+                'chunk_index': int(col("chunk_index", 0)),
+                'chunk_count': int(col("chunk_count", 1)),
+                'model': str(col("model", "")),
+                'created_at': when("created_at"),
+                'updated_at': when("updated_at"),
             }
         except Exception as e:
             self.logger.error("Failed to get vector data by index", index=index, error=str(e))
             raise
-    
+
     def _update_vector_at_index(self, dataset: Any, index: int, vector_update: VectorUpdate, current_time: str) -> None:
-        """Update vector data at specific index."""
+        """Update vector data at specific index (Deep Lake v4 column API)."""
         try:
             # Update only provided fields
             if vector_update.values is not None:
-                dataset.embedding[index] = np.array(vector_update.values, dtype=np.float32)
-            
+                dataset["embedding"][index] = np.array(vector_update.values, dtype=np.float32)
+
             if vector_update.content is not None:
-                dataset.content[index] = vector_update.content
-                # Update content hash
-                content_hash = hashlib.sha256(vector_update.content.encode()).hexdigest()
-                dataset.content_hash[index] = content_hash
-            
+                dataset["content"][index] = vector_update.content
+                dataset["content_hash"][index] = hashlib.sha256(vector_update.content.encode()).hexdigest()
+
             if vector_update.metadata is not None:
                 import json
-                metadata_json = json.dumps(vector_update.metadata)
-                dataset.metadata[index] = metadata_json
-            
+                dataset["metadata"][index] = json.dumps(vector_update.metadata)
+
             if vector_update.content_type is not None:
-                dataset.content_type[index] = vector_update.content_type
-            
+                dataset["content_type"][index] = vector_update.content_type
+
             if vector_update.language is not None:
-                dataset.language[index] = vector_update.language
-            
+                dataset["language"][index] = vector_update.language
+
             # Always update the timestamp
-            dataset.updated_at[index] = current_time
-            
-            # Commit changes
+            dataset["updated_at"][index] = current_time
+
             dataset.commit(f"Updated vector at index {index}")
-            
+
         except Exception as e:
             self.logger.error("Failed to update vector at index", index=index, error=str(e))
             raise
-    
+
     def _delete_vector_at_index(self, dataset: Any, index: int) -> None:
-        """Delete vector at specific index."""
+        """Delete the whole row at ``index`` (Deep Lake v4 ``Dataset.delete``)."""
         try:
-            # Deep Lake doesn't have a direct delete operation
-            # We need to remove the item from all tensors
-            dataset.id.pop(index)
-            dataset.document_id.pop(index)
-            dataset.chunk_id.pop(index)
-            dataset.embedding.pop(index)
-            dataset.content.pop(index)
-            dataset.content_hash.pop(index)
-            dataset.metadata.pop(index)
-            dataset.content_type.pop(index)
-            dataset.language.pop(index)
-            dataset.chunk_index.pop(index)
-            dataset.chunk_count.pop(index)
-            dataset.model.pop(index)
-            dataset.created_at.pop(index)
-            dataset.updated_at.pop(index)
-            
-            # Commit changes
+            dataset.delete(index)
             dataset.commit(f"Deleted vector at index {index}")
-            
+
         except Exception as e:
             self.logger.error("Failed to delete vector at index", index=index, error=str(e))
             raise
-    
+
     def _vector_exists(self, dataset: Any, vector_id: str) -> bool:
         """Check if a vector exists in the dataset."""
-        try:
-            # Simple implementation - in production you'd want a more efficient index
-            for i in range(len(dataset)):
-                if dataset.id[i].data()[0] == vector_id:
-                    return True
-            return False
-        except Exception:
-            return False
+        return vector_id in set(self._all_ids(dataset))
     
     async def get_dataset_stats(
         self,
