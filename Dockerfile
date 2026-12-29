@@ -18,6 +18,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY . .
 
+# Fail the build on a syntax error under the runtime Python (3.11) - e.g. 3.12-only f-string quoting
+RUN python -m compileall -q app
+
 # Create non-root user
 RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
 

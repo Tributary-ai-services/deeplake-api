@@ -13,9 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.0.1] - 2026-12-28
+## [2.0.2] - 2026-12-28
 
 ### Fixed
+- `import_export_service` used a 3.12-only nested f-string and raised `SyntaxError` on the image's Python 3.11, so the app could not start from current `main`. The Dockerfile now runs `compileall` so this fails the build.
 - **Vector search never found newly stored vectors (DL-1).** `search_vectors` scanned the first `top_k*10` rows in insertion order and re-ranked in Python; it now ranks in Deep Lake (`ORDER BY cosine_similarity` / `l2_norm`).
 
 ### Performance
