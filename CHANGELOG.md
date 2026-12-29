@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-29
+
+### Fixed
+- `GET`/`PUT`/`DELETE` of a single vector, and `skip_existing`/`overwrite` on insert, used Deep Lake v3
+  attribute access (`dataset.id[i].data()`) that does not exist on v4 datasets; lookups swallowed the
+  error and reported "not found". Rewritten on the v4 column API (`dataset["col"][i]`, `Dataset.delete`).
+- Added the missing `DeepLakeService.batch_insert_vectors` that the import jobs call (DL-8).
+
+### Added
+- Minimal CI (`.github/workflows/ci.yml`): Python 3.11 (the image's version), `compileall`, unit tests (DL-7).
+
 ## [2.0.3] - 2026-12-29
 
 ### Fixed
