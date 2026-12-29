@@ -164,3 +164,23 @@ class TestBatchedRowFetch:
         assert [r["id"] for r in got] == [f"v{i}" for i in order]
         assert {"content", "metadata", "document_id", "created_at", "embedding"} <= set(got[0])
         assert np.allclose(got[1]["embedding"], rows[3])
+
+
+class TestSearchResponseCacheShape:
+    """Repeating an identical search used to 500: the handler cached a list and validated it as one object."""
+
+    def _response(self):
+        from app.models.schemas import SearchResponse
+        return SearchResponse(results=[], total_found=0, has_more=False, query_time_ms=1.0,
+                              stats={"vectors_scanned": 0, "index_hits": 0, "filtered_results": 0,
+                                     "database_time_ms": 1.0, "post_processing_time_ms": 0.0})
+
+    def test_round_trips_the_stored_dict(self):
+        from app.api.http.v1.search import _response_from_cache
+        r = self._response()
+        assert _response_from_cache(r.model_dump(mode="json")) == r
+
+    def test_accepts_legacy_list_entries_already_in_redis(self):
+        from app.api.http.v1.search import _response_from_cache
+        r = self._response()
+        assert _response_from_cache([r.model_dump()]) == r

@@ -2,7 +2,7 @@
 
 import hashlib
 import time
-from typing import List
+from typing import List, Any
 from fastapi import APIRouter, Depends, HTTPException, status, Path
 import structlog
 
@@ -29,6 +29,19 @@ from app.models.exceptions import (
 
 
 router = APIRouter(tags=["search"])
+
+
+def _response_from_cache(cached: Any) -> SearchResponse:
+    """Rebuild a SearchResponse from a cached entry.
+
+    Entries used to be written as ``[response.model_dump()]`` (a one-element list) but read
+    back with ``SearchResponse.model_validate(entry)``, which rejects a list, so any repeat
+    of an identical query within the cache TTL returned HTTP 500. Writers now store the bare
+    dict; the list form is still accepted for entries already in Redis.
+    """
+    if isinstance(cached, list):
+        cached = cached[0]
+    return SearchResponse.model_validate(cached)
 
 
 def _hash_query(data: str) -> str:
@@ -67,9 +80,9 @@ async def search_vectors(
             metrics_service.record_cache_operation("get", "hit")
             metrics_service.record_search_query(
                 dataset_id, "vector", time.time() - start_time, 
-                len(cached_results), 0, tenant_id
+                len(_response_from_cache(cached_results).results), 0, tenant_id
             )
-            return SearchResponse.model_validate(cached_results)
+            return _response_from_cache(cached_results)
         
         metrics_service.record_cache_operation("get", "miss")
         
@@ -84,7 +97,7 @@ async def search_vectors(
         # Cache the results
         await cache_manager.cache_search_results(
             dataset_id, query_hash, options_hash, 
-            [search_response.model_dump()], tenant_id
+            search_response.model_dump(mode="json"), tenant_id
         )
         
         # Update metrics
@@ -180,9 +193,9 @@ async def search_by_text(
             metrics_service.record_cache_operation("get", "hit")
             metrics_service.record_search_query(
                 dataset_id, "text", time.time() - start_time, 
-                len(cached_results), 0, tenant_id
+                len(_response_from_cache(cached_results).results), 0, tenant_id
             )
-            return SearchResponse.model_validate(cached_results)
+            return _response_from_cache(cached_results)
         
         metrics_service.record_cache_operation("get", "miss")
         
@@ -197,7 +210,7 @@ async def search_by_text(
         # Cache the results
         await cache_manager.cache_search_results(
             dataset_id, text_hash, options_hash, 
-            [search_response.model_dump()], tenant_id
+            search_response.model_dump(mode="json"), tenant_id
         )
         
         # Update metrics
