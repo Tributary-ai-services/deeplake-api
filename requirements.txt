@@ -5,7 +5,7 @@ pydantic-settings>=2.0.0
 grpcio>=1.60.0
 grpcio-tools>=1.60.0
 protobuf>=4.25.0
-deeplake>=4.0.0
+deeplake==4.4.4  # pinned to the version that wrote the live datasets and that DL-1 was verified on
 numpy>=1.24.0
 redis>=5.0.0
 prometheus-client>=0.19.0
