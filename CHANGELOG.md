@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-29
+
+### Fixed
+- A repeated identical vector or text search returned HTTP 500 for the 300 s cache TTL: the handler cached a one-element list but validated it as a single `SearchResponse`. Entries are now stored as the response dict; the old list shape is still read.
+
 ## [2.0.2] - 2026-12-28
 
 ### Fixed
