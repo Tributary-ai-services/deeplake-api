@@ -13,6 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-28
+
+### Fixed
+- **Vector search never found newly stored vectors (DL-1).** `search_vectors` scanned the first `top_k*10` rows in insertion order and re-ranked in Python; it now ranks in Deep Lake (`ORDER BY cosine_similarity` / `l2_norm`).
+
+### Performance
+- Exact search is served from an in-process float32 embedding matrix (LRU, `PERFORMANCE_VECTOR_MATRIX_CACHE_MB`, default 256, `0` disables; over-budget datasets fall back to the TQL scan). 18 ms vs 93 ms median on a 2,927 x 1536 dataset.
+- Removed an eager debug log that formatted every candidate row (including its embedding) on each search.
+
 ## [2.0.0] - 2025-01-19
 
 ### Added
